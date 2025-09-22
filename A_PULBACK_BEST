@@ -1,0 +1,400 @@
+// == PULBACK COM CANAL  1M + CONF 3M (COMPRAS & VENDAS + FILTRO LATERALIZAÇÃO) ==
+// Mini-índice B3 (WIN) – gráfico 1m
+// Entradas: breakout / reteste / pullback
+// Filtros: inclinação, distância mínima, 2 de 3 candles, candle forte, lateralização
+// Extras: cooldown, stop fixo ou ATR, alvo fixo ou RR, meta/perda diária, debug
+
+// ================== INPUTS ==================
+input
+  PeriodoMME1M(7);
+  PeriodoMME3M(9);
+  ATRPeriodo(14);
+  ATRTipo(2);
+
+  // ► Stop/Alvo
+  UsarStopsFixos(true);
+  StopFixoPts(100);
+  AlvoFixoPts(75);
+
+  // ► Stops dinâmicos
+  FatorStopATR(1.2);
+  StopMinPts(70);
+  StopMaxPts(220);
+  RiskRR(2.0);
+
+  // ► Estratégia
+  TolPullATR(0.35);
+  BreakN(20);
+  DistMinEMAsATR(0.15);
+  MaxEntradasPorCandle(1);
+
+  // ► Candle forte e cooldown
+  UsarCandleForte(true);
+  MinProporcaoCorpoForte(0.55);
+  MaxProporcaoPavioSup(0.45);
+  MaxProporcaoPavioInf(0.45);
+  CooldownStrongBars(1); // nº de barras anteriores com candle forte que bloqueiam novas entradas
+
+  // ► Dois de Três
+  UsarDoisDeTres(true);
+
+  // ► Meta/perda diária (placeholders – atualizar conforme sua gestão)
+  MetaDiariaPts(1000);
+  LimitePerdaPts(-200);
+
+  // ► Lateralização
+  UsarFiltroLateral(true);
+  MaxLarguraPts(290);
+  MinBarrasLaterais(3);
+  CorLinhaTopo(clGreen);
+  CorLinhaFundo(clgreen);
+
+  DebugMode(true);
+
+// ================== VARIÁVEIS ==================
+var
+  EMA1, EMA3, ATR: Float;
+  StopDist, StopPrice, Target: Float;
+  EntryPriceLong, EntryPriceShort: Float;
+
+  // Séries de nível para breakout/reteste
+  HpcSer, LpcSer: Float;
+
+  // Compras
+  SinalBreakC, SinalRetestC, SinalPullC: Boolean;
+  EntradaValidaC, RisingEdge: Boolean;
+  DoisDeTresAltos, CandleForteAlta, EMAInclinadoC, DistanciaOKC: Boolean;
+
+  // Vendas
+  SinalBreakV, SinalRetestV, SinalPullV: Boolean;
+  EntradaValidaV, FallingEdge: Boolean;
+  DoisDeTresBaixos, CandleForteBaixa, EMAInclinadoV, DistanciaOKV: Boolean;
+
+  // Candle forte / cooldown
+  Corpo, Range, ProporcaoCorpo, PavioSup, PavioInf: Float;
+  CandleFortePrevAny, CandleFortePrev2Any, BlockCooldown: Boolean;
+
+  // Controle diário (placeholders)
+  PontosDia: Float;
+  MetaAtingida, PerdaAtingida: Boolean;
+  DataRef: float;
+
+  // Controle de gatilho e limite por candle
+  PrevEntradaValidaC, PrevEntradaValidaV: Boolean;
+  EntradasNoCandle, PrevBar: Integer;
+
+  // Lateralização
+  EmLateral, TemFaixaValida: Boolean;
+  ContLateral: Integer;
+  TopoFaixa, FundoFaixa: Float;
+
+// ================== INÍCIO ==================
+begin
+  if CurrentBar = 1 then
+  begin
+    PrevEntradaValidaC := false;
+    PrevEntradaValidaV := false;
+    EntradasNoCandle   := 0;
+    PrevBar            := -1;
+    PontosDia          := 0;
+    MetaAtingida       := false;
+    PerdaAtingida      := false;
+    DataRef            := Date;
+
+    EntryPriceLong     := 0;
+    EntryPriceShort    := 0;
+
+    EmLateral          := false;
+    TemFaixaValida     := false;
+    ContLateral        := 0;
+    TopoFaixa          := 0;
+    FundoFaixa         := 0;
+  end;
+
+  // ===== GUARDA DE HISTÓRICO =====
+  // Evita acessar [1]/[2] ou Highest/Lowest sem janela mínima disponível
+  if CurrentBar < Max(BreakN + 3, 20) then
+  begin
+    PrevEntradaValidaC := false;
+    PrevEntradaValidaV := false;
+    
+  end;
+
+  // ===== RESET DIÁRIO =====
+  if Date <> DataRef then
+  begin
+    PontosDia     := 0;
+    MetaAtingida  := false;
+    PerdaAtingida := false;
+    DataRef       := Date;
+  end;
+
+  // ===== RESET POR CANDLE =====
+  if PrevBar <> CurrentBar then
+  begin
+    EntradasNoCandle := 0;
+    PrevBar          := CurrentBar;
+  end;
+
+  // ===== MÉTRICAS PRINCIPAIS =====
+  EMA1 := xAverage(Close, PeriodoMME1M);
+  EMA3 := xAverage(Close, PeriodoMME3M * 3);
+  ATR  := AvgTrueRange(ATRPeriodo, ATRTipo);
+
+  StopDist := ATR * FatorStopATR;
+  if StopDist < StopMinPts then StopDist := StopMinPts;
+  if StopDist > StopMaxPts then StopDist := StopMaxPts;
+
+  // ===== SÉRIES DE NÍVEL PARA BREAKOUT/RETESTE =====
+  HpcSer := Highest(High, BreakN);
+  LpcSer := Lowest(Low,  BreakN);
+
+  // ===== LATERALIZAÇÃO =====
+  if UsarFiltroLateral then
+  begin
+    // critério: EMAs próximas em termos de ATR
+    if Abs(EMA1 - EMA3) < (DistMinEMAsATR * ATR) then
+    begin
+      ContLateral := ContLateral + 1;
+
+      if not EmLateral then
+      begin
+        EmLateral := true;
+        TopoFaixa := High;
+        FundoFaixa:= Low;
+      end
+      else
+      begin
+        if High > TopoFaixa then TopoFaixa := High;
+        if Low  < FundoFaixa then FundoFaixa := Low;
+      end;
+
+      // Faixa válida (mantemos memória da última)
+      if (ContLateral >= MinBarrasLaterais) and ((TopoFaixa - FundoFaixa) <= MaxLarguraPts) then
+      begin
+        TemFaixaValida := true;
+        if DebugMode then
+        begin
+          HorizontalLineCustom(TopoFaixa, CorLinhaTopo, 2, psDash,
+                               "LAT TOP", 10, tpTopRight, CurrentBar-ContLateral+1, CurrentBar, 2);
+          HorizontalLineCustom(FundoFaixa, CorLinhaFundo, 2, psDash,
+                               "LAT BOT", 10, tpTopRight, CurrentBar-ContLateral+1, CurrentBar, 2);
+        end;
+      end;
+    end
+    else
+    begin
+      // Saiu da condição de lateral — preserva Topo/Fundo (para exigir rompimento “pós-faixa”)
+      EmLateral   := false;
+      ContLateral := 0;
+      // TemFaixaValida permanece true até que uma nova condição o invalide naturalmente
+    end;
+  end
+  else
+  begin
+    EmLateral      := false;
+    ContLateral    := 0;
+    TemFaixaValida := false;
+  end;
+
+  // ===== CANDLE FORTE =====
+  CandleForteAlta  := false;
+  CandleForteBaixa := false;
+
+  Range := High - Low;
+  if Range > 0 then
+  begin
+    Corpo          := Abs(Close - Open);
+    ProporcaoCorpo := Corpo / Range;
+
+    if Close >= Open then
+    begin
+      PavioSup := High - Close;
+      PavioInf := Open - Low;
+      CandleForteAlta :=
+          (ProporcaoCorpo >= MinProporcaoCorpoForte)
+       and ((PavioSup / Range) <= MaxProporcaoPavioSup)
+       and ((PavioInf / Range) <= MaxProporcaoPavioInf);
+    end
+    else
+    begin
+      PavioSup := High - Open;
+      PavioInf := Close - Low;
+      CandleForteBaixa :=
+          (ProporcaoCorpo >= MinProporcaoCorpoForte)
+       and ((PavioSup / Range) <= MaxProporcaoPavioSup)
+       and ((PavioInf / Range) <= MaxProporcaoPavioInf);
+    end;
+  end;
+
+  // ===== COOLDOWN APÓS CANDLE FORTE =====
+  CandleFortePrevAny  := CandleForteAlta[1]  or CandleForteBaixa[1];
+  CandleFortePrev2Any := CandleForteAlta[2]  or CandleForteBaixa[2];
+
+  BlockCooldown := false;
+  if CooldownStrongBars >= 1 then BlockCooldown := BlockCooldown or CandleFortePrevAny;
+  if CooldownStrongBars >= 2 then BlockCooldown := BlockCooldown or CandleFortePrev2Any;
+
+  // ===== REGRAS COMPRAS =====
+  EMAInclinadoC := (EMA1 > EMA1[1]) and (EMA3 > EMA3[1]);
+  DistanciaOKC  := Abs(EMA1 - EMA3) > (DistMinEMAsATR * ATR);
+
+  // Dois de três (alta)
+  DoisDeTresAltos :=
+       ((Close > Close[1]) and (Close[1] > Close[2]))
+    or ((Close > Close[1]) and (Close[2] > Close[3]))
+    or ((Close[1] > Close[2]) and (Close[2] > Close[3]));
+
+  // Sinais
+  SinalBreakC  := (High > HpcSer[1]) and (Close > HpcSer[1] + 0.20*ATR);
+  SinalRetestC := (High[1] > HpcSer[1]) and (Abs(Close - HpcSer[1]) <= 0.45*ATR);
+  SinalPullC   := (Low <= EMA1 + TolPullATR*ATR) and (Close > EMA1) and (Close > Open);
+
+  // Só exige rompimento do canal se houver faixa válida e estivermos fora de lateral
+ { EntradaValidaC := (EMA1 >= EMA3)
+                    and EMAInclinadoC
+                    and DistanciaOKC
+                    and (SinalBreakC or SinalRetestC or SinalPullC)
+                    and ((not UsarDoisDeTres) or DoisDeTresAltos)
+                    and ((not UsarCandleForte) or CandleForteAlta)
+                    and ((not TemFaixaValida) or ((not EmLateral) and (Close > TopoFaixa)))
+                    and (not BlockCooldown)
+                    and (not MetaAtingida)
+                    and (not PerdaAtingida);    }
+
+  EntradaValidaC := (EMA1 >= EMA3)
+                  and EMAInclinadoC
+                  and DistanciaOKC
+                  and (SinalBreakC or SinalRetestC or SinalPullC)
+                  and ((not UsarDoisDeTres) or DoisDeTresAltos)
+                  and ((not UsarCandleForte) or CandleForteAlta)
+                  // BLOQUEIO: se está em lateral, não entra
+                  and (not EmLateral)
+                  // Só exige rompimento se existir faixa válida
+                  and ((not TemFaixaValida) or (Close > TopoFaixa))
+                  and (not BlockCooldown)
+                  and (not MetaAtingida)
+                  and (not PerdaAtingida)
+                  and ((PavioSup / Range) <= 0.35)    // limita pavio superior a 35%
+                  and ((PavioInf / Range) <= 0.35)   // limita pavio inferior a 35%
+                  and (Abs(Close - EMA1) < 2.0*ATR) ;  // evita compras em mercado esticado
+                 // and ((not TemFaixaValida) or (Close > TopoFaixa))  // compra só se fechar acima
+                  //and (not (TemFaixaValida and (Close <= TopoFaixa) and (Close >= FundoFaixa)));
+
+
+
+
+  RisingEdge := EntradaValidaC and (not PrevEntradaValidaC);
+
+  // ===== REGRAS VENDAS =====
+  EMAInclinadoV := (EMA1 < EMA1[1]) and (EMA3 < EMA3[1]);
+  DistanciaOKV  := Abs(EMA1 - EMA3) > (DistMinEMAsATR * ATR);
+
+  // Dois de três (baixa)
+  DoisDeTresBaixos :=
+       ((Close < Close[1]) and (Close[1] < Close[2]))
+    or ((Close < Close[1]) and (Close[2] < Close[3]))
+    or ((Close[1] < Close[2]) and (Close[2] < Close[3]));
+
+  // Sinais
+  SinalBreakV  := (Low  < LpcSer[1]) and (Close < LpcSer[1] - 0.20*ATR);
+  SinalRetestV := (Low[1] < LpcSer[1]) and (Abs(Close - LpcSer[1]) <= 0.45*ATR);
+  SinalPullV   := (High >= EMA1 - TolPullATR*ATR) and (Close < EMA1) and (Close < Open);
+
+  {EntradaValidaV := (EMA1 <= EMA3)
+                    and EMAInclinadoV
+                    and DistanciaOKV
+                    and (SinalBreakV or SinalRetestV or SinalPullV)
+                    and ((not UsarDoisDeTres) or DoisDeTresBaixos)
+                    and ((not UsarCandleForte) or CandleForteBaixa)
+                    and (Low < Low[1])
+                    and ((not TemFaixaValida) or ((not EmLateral) and (Close < FundoFaixa)))
+                    and (not BlockCooldown)
+                    and (not MetaAtingida)
+                    and (not PerdaAtingida);  }
+
+   EntradaValidaV := (EMA1 <= EMA3)
+                  and EMAInclinadoV
+                  and DistanciaOKV
+                  and (SinalBreakV or SinalRetestV or SinalPullV)
+                  and ((not UsarDoisDeTres) or DoisDeTresBaixos)
+                  and ((not UsarCandleForte) or CandleForteBaixa)
+                  and (Low < Low[1])
+                  // BLOQUEIO: se está em lateral, não entra
+                  and (not EmLateral)
+                  // Só exige rompimento se existir faixa válida
+                  and ((not TemFaixaValida) or (Close < FundoFaixa))
+                  and (not BlockCooldown)
+                  and (not MetaAtingida)
+                  and (not PerdaAtingida)
+                  and ((PavioSup / Range) <= 0.35)    // sombra superior não pode ser exagerada
+                //  and ((PavioInf / Range) <= 0.35)    // sombra inferior controlada também
+                //  and (Abs(Close - EMA1) < 2.0*ATR)   // evita compras em mercado esticado
+
+
+                  and ((not TemFaixaValida) or (Close < FundoFaixa))  // venda só se fechar abaixo
+                  and (not (TemFaixaValida and (Close >= FundoFaixa) and (Close <= TopoFaixa)))  ;
+
+
+   
+
+  FallingEdge := EntradaValidaV and (not PrevEntradaValidaV);
+
+  // ===== LIMITE DE ENTRADAS POR CANDLE =====
+  if EntradasNoCandle < MaxEntradasPorCandle then
+  begin
+    // ===== EXECUÇÃO – COMPRAS =====
+    if (not HasPosition) and RisingEdge then
+    begin
+      if UsarStopsFixos then
+      begin
+        StopPrice := Close - StopFixoPts;
+        Target    := Close + AlvoFixoPts;
+      end
+      else
+      begin
+        StopPrice := Close - StopDist;
+        Target    := Close + StopDist * RiskRR;
+      end;
+
+      BuyAtMarket;
+      SellToCoverStop(StopPrice, StopPrice - 1);
+      SellToCoverLimit(Target);
+
+      EntryPriceLong   := Close;
+      EntradasNoCandle := EntradasNoCandle + 1;
+
+      if DebugMode then PlotText("BUY [OK]", Date, Time, Low, clGreen);
+    end;
+
+    // ===== EXECUÇÃO – VENDAS =====
+    if (not HasPosition) and FallingEdge then
+    begin
+      if UsarStopsFixos then
+      begin
+        StopPrice := Close + StopFixoPts;
+        Target    := Close - AlvoFixoPts;
+      end
+      else
+      begin
+        StopPrice := Close + StopDist;
+        Target    := Close - StopDist * RiskRR;
+      end;
+
+      SellShortAtMarket;
+      BuyToCoverStop(StopPrice, StopPrice + 1);
+      BuyToCoverLimit(Target);
+
+      EntryPriceShort  := Close;
+      EntradasNoCandle := EntradasNoCandle + 1;
+
+      if DebugMode then PlotText("SELL [OK]", Date, Time, High, clRed);
+    end;
+  end;
+
+  
+
+  // ===== MEMÓRIA DOS GATILHOS =====
+  PrevEntradaValidaC := EntradaValidaC;
+  PrevEntradaValidaV := EntradaValidaV;
+end;
